@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Opensky Overlay</title>
+  <link rel="stylesheet" href="vendor/katex/katex.min.css" />
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      color: #697a8d;
+      user-select: none;
+    }
+
+    body {
+      padding: 0;
+      display: flex;
+      align-items: flex-end;
+      justify-content: flex-start;
+    }
+
+    .card {
+      position: relative;
+      flex-shrink: 0;
+      background: #ffffff;
+      color: #697a8d;
+      border: 1px solid rgba(105, 122, 141, 0.22);
+      border-radius: 5px;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
+      overflow: hidden;
+      opacity: 0;
+      transition: opacity 0.12s ease;
+    }
+
+    .card.visible {
+      opacity: 1;
+    }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 32px;
+      padding: 4px 10px;
+      cursor: pointer;
+    }
+
+    .ans-value {
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1.35;
+      color: #5c6c7f;
+      word-break: break-word;
+      user-select: text;
+    }
+
+    .muted-text {
+      font-size: 12.5px;
+      font-weight: 400;
+      color: #9aa6b4;
+      white-space: nowrap;
+    }
+
+    .hover-controls {
+      display: flex;
+      align-items: center;
+      gap: 3px;
+      margin-left: 4px;
+      opacity: 0;
+      transition: opacity 0.14s ease;
+      flex-shrink: 0;
+    }
+
+    .card:hover .hover-controls,
+    .hover-controls.always {
+      opacity: 1;
+    }
+
+    .ctrl-btn {
+      border: none;
+      background: transparent;
+      color: #9aa6b4;
+      border-radius: 3px;
+      padding: 1px 5px;
+      font-size: 11.5px;
+      cursor: pointer;
+      line-height: 1.3;
+    }
+
+    .ctrl-btn:hover {
+      background: #f1f3f6;
+      color: #495768;
+    }
+
+    .nav-count {
+      font-size: 11px;
+      color: #b0bac5;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .katex {
+      font-size: 1.0em;
+      color: #5c6c7f;
+    }
+  </style>
+</head>
+<body>
+  <div id="card" class="card"></div>
+
+  <script src="vendor/katex/katex.min.js"></script>
+  <script>
+    const api = window.openskyPortable;
+    const card = document.getElementById("card");
+
+    let currentMatches = [];
+    let selectedIdx = 0;
+    let hideTimer = null;
+    let dismissTimer = null;
+    let remainingMs = 0;
+    let timerStartedAt = 0;
+    let totalDurationMs = 0;
+    let isHovered = false;
+
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderMath(str) {
+      const s = String(str || "");
+      if (!window.katex || typeof window.katex.renderToString !== "function") {
+        return escapeHtml(s);
+      }
+      return s.replace(/\$([^$]+)\$/g, (_, tex) => {
+        try {
+          return window.katex.renderToString(tex, { throwOnError: false, displayMode: false });
+        } catch {
+          return escapeHtml(tex);
+        }
+      });
+    }
+
+    function clearAutoHide() {
+      if (hideTimer) {
+        clearTimeout(hideTimer);
+        hideTimer = null;
+      }
+    }
+
+    function clearDismissTimer() {
+      if (dismissTimer) {
+        clearTimeout(dismissTimer);
+        dismissTimer = null;
+      }
+    }
+
+    function startAutoHide(ms) {
+      clearAutoHide();
+      totalDurationMs = ms;
+      remainingMs = ms;
+      if (!ms || ms <= 0) return;
+
+      if (!isHovered) {
+        timerStartedAt = Date.now();
+        hideTimer = setTimeout(() => {
+          dismissOverlay();
+        }, ms);
+      }
+    }
+
+    function dismissOverlay() {
+      clearAutoHide();
+      clearDismissTimer();
+      card.classList.remove("visible");
+      dismissTimer = setTimeout(() => {
+        dismissTimer = null;
+        api.hideOverlay();
+      }, 130);
+    }
+
+    card.addEventListener("mouseenter", () => {
+      isHovered = true;
+      if (hideTimer && totalDurationMs > 0) {
+        const elapsed = Date.now() - timerStartedAt;
+        remainingMs = Math.max(400, remainingMs - elapsed);
+        clearAutoHide();
+      }
+    });
+
+    card.addEventListener("mouseleave", () => {
+      isHovered = false;
+      if (totalDurationMs > 0 && remainingMs > 0 && card.classList.contains("visible")) {
+        timerStartedAt = Date.now();
+        hideTimer = setTimeout(() => dismissOverlay(), remainingMs);
+      }
+    });
+
+    card.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      dismissOverlay();
+    });
+
+    function notifySize(maxWidth) {
+      card.style.width = "max-content";
+      card.style.maxWidth = (maxWidth || 440) + "px";
+      void card.offsetHeight;
+      const rect = card.getBoundingClientRect();
+      const w = Math.max(44, Math.min(maxWidth || 440, Math.ceil(rect.width + 4)));
+      const h = Math.max(32, Math.min(180, Math.ceil(rect.height + 2)));
+      card.classList.add("visible");
+      api.resizeOverlay({ width: w, height: h });
+    }
+
+    function renderAnswerCard(durationMs) {
+      const m = currentMatches[selectedIdx] || currentMatches[0];
+      if (!m) return;
+
+      const navHtml =
+        currentMatches.length > 1
+          ? `<button class="ctrl-btn" id="prevBtn" title="Предыдущий">‹</button>
+             <span class="nav-count">${selectedIdx + 1}/${currentMatches.length}</span>
+             <button class="ctrl-btn" id="nextBtn" title="Следующий">›</button>`
+          : "";
+
+      card.className = "card";
+      card.innerHTML = `
+        <div class="row" id="ansRow">
+          <div class="ans-value">${renderMath(m.correctText)}</div>
+          <div class="hover-controls">
+            ${navHtml}
+            <button class="ctrl-btn" id="closeBtn" title="Скрыть">×</button>
+          </div>
+        </div>
+      `;
+
+      document.getElementById("prevBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        selectedIdx = (selectedIdx - 1 + currentMatches.length) % currentMatches.length;
+        renderAnswerCard(durationMs);
+      });
+      document.getElementById("nextBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        selectedIdx = (selectedIdx + 1) % currentMatches.length;
+        renderAnswerCard(durationMs);
+      });
+      document.getElementById("closeBtn")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        dismissOverlay();
+      });
+      document.getElementById("ansRow")?.addEventListener("click", () => {
+        if (window.getSelection && window.getSelection().toString()) return;
+        dismissOverlay();
+      });
+
+      notifySize(440);
+      startAutoHide(durationMs);
+    }
+
+    api.onOverlayPayload((payload) => {
+      clearAutoHide();
+      clearDismissTimer();
+      isHovered = false;
+
+      if (!payload || payload.type === "hide") {
+        card.classList.remove("visible");
+        api.hideOverlay();
+        return;
+      }
+
+      if (payload.type === "scanning") {
+        card.className = "card";
+        card.innerHTML = `
+          <div class="row">
+            <span class="muted-text">···</span>
+          </div>
+        `;
+        notifySize(60);
+        return;
+      }
+
+      if (payload.type === "answer" && Array.isArray(payload.matches) && payload.matches.length) {
+        currentMatches = payload.matches;
+        selectedIdx = 0;
+        renderAnswerCard(payload.durationMs ?? 8000);
+        return;
+      }
+
+      if (payload.type === "empty") {
+        const dur = payload.durationMs ?? 3000;
+        card.className = "card";
+        card.innerHTML = `
+          <div class="row" id="emptyRow">
+            <span class="muted-text">—</span>
+            <div class="hover-controls">
+              <button class="ctrl-btn" id="openSearchBtn">Поиск</button>
+              <button class="ctrl-btn" id="closeBtn">×</button>
+            </div>
+          </div>
+        `;
+        document.getElementById("openSearchBtn")?.addEventListener("click", (e) => {
+          e.stopPropagation();
+          dismissOverlay();
+          api.openSettings({ focusSearch: true });
+        });
+        document.getElementById("closeBtn")?.addEventListener("click", (e) => {
+          e.stopPropagation();
+          dismissOverlay();
+        });
+        document.getElementById("emptyRow")?.addEventListener("click", () => dismissOverlay());
+        notifySize(160);
+        startAutoHide(dur);
+        return;
+      }
+
+      if (payload.type === "error") {
+        const dur = payload.durationMs ?? 4000;
+        card.className = "card";
+        card.innerHTML = `
+          <div class="row" id="errRow">
+            <span class="muted-text">${escapeHtml(payload.message || "Ошибка")}</span>
+          </div>
+        `;
+        document.getElementById("errRow")?.addEventListener("click", () => dismissOverlay());
+        notifySize(280);
+        startAutoHide(dur);
+        return;
+      }
+
+      if (payload.type === "info") {
+        const dur = payload.durationMs ?? 4000;
+        const hk = payload.hotkeyLabel ? ` (${escapeHtml(payload.hotkeyLabel)})` : "";
+        const actionsHtml = payload.showActions
+          ? `<div class="hover-controls always">
+               <button class="ctrl-btn" id="openSettingsBtn">Настройки</button>
+               <button class="ctrl-btn" id="quitAppBtn">Выход</button>
+               <button class="ctrl-btn" id="closeBtn">×</button>
+             </div>`
+          : "";
+        card.className = "card";
+        card.innerHTML = `
+          <div class="row">
+            <span class="muted-text">${escapeHtml(payload.message || "")}${hk}</span>
+            ${actionsHtml}
+          </div>
+        `;
+        document.getElementById("openSettingsBtn")?.addEventListener("click", () => {
+          dismissOverlay();
+          api.openSettings({});
+        });
+        document.getElementById("quitAppBtn")?.addEventListener("click", () => api.quitApp());
+        document.getElementById("closeBtn")?.addEventListener("click", () => dismissOverlay());
+        notifySize(360);
+        startAutoHide(dur);
+      }
+    });
+  </script>
+</body>
+</html>

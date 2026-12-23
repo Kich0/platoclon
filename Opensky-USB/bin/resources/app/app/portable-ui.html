@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Opensky Portable — Оффлайн-помощник</title>
+  <link rel="stylesheet" href="vendor/katex/katex.min.css" />
+  <link rel="stylesheet" href="portable-ui.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- Draggable Compact Titlebar -->
+    <header class="titlebar">
+      <div class="brand">
+        <span id="statusDot" class="dot loading"></span>
+        <span class="title">Opensky Portable</span>
+        <span id="statusText" class="status-text">Загрузка OCR...</span>
+      </div>
+      <div class="win-actions">
+        <button id="pinBtn" class="icon-btn active" title="Поверх всех окон">📌</button>
+        <button id="minBtn" class="icon-btn" title="Скрыть в трей">—</button>
+        <button id="closeBtn" class="icon-btn close" title="Скрыть в трей (Ё продолжит работать)">✕</button>
+      </div>
+    </header>
+
+    <!-- Primary 2-Button Control Bar -->
+    <section class="action-bar">
+      <button id="scanBtn" class="btn-primary" type="button">
+        <span class="btn-label">Проверить экран</span>
+        <kbd id="hotkeyBadge">Ё</kbd>
+      </button>
+      <button id="drawerBtn" class="btn-secondary" type="button">
+        <span>База</span>
+        <span id="dbCountBadge" class="pill">0</span>
+      </button>
+    </section>
+
+    <!-- Collapsible Database & Settings Drawer -->
+    <section id="drawer" class="drawer hidden">
+      <div class="drawer-row">
+        <input
+          id="searchInput"
+          class="search-input"
+          type="text"
+          placeholder="Быстрый поиск (номер, слово или термин, напр. Фрейд, Тенгри, память)..."
+        />
+      </div>
+      <div id="searchResults" class="search-results hidden"></div>
+
+      <div class="settings-grid">
+        <div class="setting-item">
+          <label for="hotkeySelect">Кнопка запуска:</label>
+          <select id="hotkeySelect">
+            <option value="`">Ё / ` (рекомендуется)</option>
+            <option value="Alt+`">Alt + Ё</option>
+            <option value="F9">F9</option>
+            <option value="F8">F8</option>
+            <option value="Control+Space">Ctrl + Space</option>
+          </select>
+        </div>
+
+        <div class="setting-item">
+          <label>Область экрана:</label>
+          <div class="region-controls">
+            <button id="regionBtn" class="mini-btn" type="button">Выбрать область</button>
+            <button id="clearRegionBtn" class="mini-btn hidden" type="button">Весь экран</button>
+          </div>
+        </div>
+        <div class="setting-item">
+          <label for="overlayPosSelect">Позиция ответа на экране:</label>
+          <select id="overlayPosSelect">
+            <option value="bottom-left-bar">Снизу слева (в нижней строке)</option>
+            <option value="bottom-left">Снизу слева</option>
+            <option value="bottom-right">Снизу справа</option>
+            <option value="top-right">Сверху справа</option>
+            <option value="top-left">Сверху слева</option>
+            <option value="top-center">Сверху по центру</option>
+          </select>
+        </div>
+
+        <div class="setting-item">
+          <label for="overlayDurSelect">Автоскрытие ответа:</label>
+          <select id="overlayDurSelect">
+            <option value="5000">5 секунд</option>
+            <option value="8000">8 секунд</option>
+            <option value="12000">12 секунд</option>
+            <option value="0">Пока не закрою</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="regionInfo" class="muted-note">Режим: весь экран (совет: выберите область теста для ускорения на слабом ПК)</div>
+
+      <div class="db-footer">
+        <div id="filesList" class="files-list"></div>
+        <div class="db-buttons">
+          <button id="importBtn" class="mini-btn accent" type="button">+ Загрузить вопросы</button>
+          <button id="openFolderBtn" class="mini-btn" type="button">Папка data/</button>
+          <button id="reloadBtn" class="mini-btn" type="button">Обновить</button>
+          <button id="quitBtn" class="mini-btn danger" type="button">Выход</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Result Display Panel -->
+    <main id="resultArea" class="result-area">
+      <div class="empty-state">
+        <div class="empty-title">Работает в фоне (в трее)</div>
+        <div class="empty-desc">
+          Закройте это окно — при нажатии <kbd id="emptyHotkey">Ё</kbd> правильный ответ появится прямо поверх экрана без открытия приложения.
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <script src="vendor/katex/katex.min.js"></script>
+  <script src="portable-ui.js"></script>
+</body>
+</html>

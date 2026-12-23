@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Выбор области экрана</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: rgba(10, 15, 24, 0.35);
+      cursor: crosshair;
+      font-family: "Segoe UI", system-ui, sans-serif;
+    }
+    .hint {
+      position: fixed;
+      top: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #111827;
+      color: #f8fafc;
+      padding: 10px 18px;
+      border-radius: 10px;
+      font-size: 14px;
+      border: 1px solid rgba(56, 189, 248, 0.5);
+      box-shadow: 0 8px 28px rgba(0, 0, 0, 0.45);
+      pointer-events: none;
+    }
+    #box {
+      position: fixed;
+      border: 2px solid #38bdf8;
+      background: rgba(56, 189, 248, 0.14);
+      display: none;
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="hint">Выделите мышкой область с вопросом и вариантами ответов (Esc — отмена)</div>
+  <div id="box"></div>
+  <script>
+    const box = document.getElementById("box");
+    let start = null;
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") window.openskyPortable.sendRegionCancelled();
+    });
+
+    window.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      start = { x: e.clientX, y: e.clientY };
+      box.style.display = "block";
+      box.style.left = start.x + "px";
+      box.style.top = start.y + "px";
+      box.style.width = "0px";
+      box.style.height = "0px";
+    });
+
+    window.addEventListener("mousemove", (e) => {
+      if (!start) return;
+      const x = Math.min(start.x, e.clientX);
+      const y = Math.min(start.y, e.clientY);
+      const w = Math.abs(e.clientX - start.x);
+      const h = Math.abs(e.clientY - start.y);
+      box.style.left = x + "px";
+      box.style.top = y + "px";
+      box.style.width = w + "px";
+      box.style.height = h + "px";
+    });
+
+    window.addEventListener("mouseup", (e) => {
+      if (!start) return;
+      const rect = {
+        x: Math.min(start.x, e.clientX),
+        y: Math.min(start.y, e.clientY),
+        width: Math.abs(e.clientX - start.x),
+        height: Math.abs(e.clientY - start.y),
+      };
+      start = null;
+      if (rect.width > 30 && rect.height > 30) {
+        window.openskyPortable.sendRegionSelected(rect);
+      } else {
+        window.openskyPortable.sendRegionCancelled();
+      }
+    });
+  </script>
+</body>
+</html>

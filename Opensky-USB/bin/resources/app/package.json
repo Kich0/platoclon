@@ -1,0 +1,37 @@
+{
+  "name": "opensky-portable",
+  "productName": "Opensky Portable",
+  "version": "0.9.10-portable",
+  "private": true,
+  "description": "Offline portable screen Q&A assistant adapted from Opensky",
+  "author": "Saad Kamal and Opensky contributors (Portable Offline Edition)",
+  "main": "app/portable-main.js",
+  "dependencies": {
+    "@tesseract.js-data/eng": "1.0.0",
+    "@tesseract.js-data/rus": "^1.0.0",
+    "electron-updater": "6.8.11",
+    "katex": "^0.19.1",
+    "koffi": "^3.5.0",
+    "tesseract-wasm": "0.11.0",
+    "ws": "^8.23.2"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/saadkamal/opensky.git"
+  },
+  "homepage": "https://github.com/saadkamal/opensky",
+  "bugs": {
+    "url": "https://github.com/saadkamal/opensky/issues"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "overrides": {
+    "@electron/asar": "$@electron/asar",
+    "tar": "8.1.8",
+    "minimatch@>=7": "11.0.13",
+    "semver@7": "7.8.6",
+    "plist": "5.0.1"
+  }
+}

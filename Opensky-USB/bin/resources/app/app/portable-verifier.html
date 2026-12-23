@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <title>Opensky Visual Verifier</title>
+  <link rel="stylesheet" href="vendor/katex/katex.min.css" />
+  <style>
+    body {
+      margin: 0;
+      padding: 10px;
+      background: #ffffff;
+      color: #000000;
+      font-family: "Segoe UI", Arial, sans-serif;
+    }
+    #root {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-start;
+      gap: 14px 20px;
+    }
+    .item {
+      display: inline-block;
+      white-space: nowrap;
+      font-size: 20px;
+      font-weight: 400;
+      padding: 2px 4px;
+    }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script src="vendor/katex/katex.min.js"></script>
+  <script>
+    function escapeHtml(str) {
+      return String(str || "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function renderLatex(str) {
+      const s = String(str || "");
+      if (!window.katex || typeof window.katex.renderToString !== "function") {
+        return escapeHtml(s);
+      }
+      return s.replace(/\$([^$]+)\$/g, (_, tex) => {
+        try {
+          return window.katex.renderToString(tex, { throwOnError: false, displayMode: false });
+        } catch {
+          return escapeHtml(tex);
+        }
+      });
+    }
+
+    window.renderItems = async (items) => {
+      const root = document.getElementById("root");
+      root.innerHTML = items
+        .map((it, idx) => `<span class="item" id="it_${idx}">${renderLatex(it.text)}</span>`)
+        .join("");
+      if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const cssW = document.documentElement.clientWidth || 1400;
+      const rects = items.map((_, idx) => {
+        const el = document.getElementById("it_" + idx);
+        const r = el.getBoundingClientRect();
+        return { x: r.left, y: r.top, w: r.width, h: r.height };
+      });
+      return { cssW, rects };
+    };
+  </script>
+</body>
+</html>
