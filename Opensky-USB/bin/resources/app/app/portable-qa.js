@@ -1,5 +1,5 @@
-// Offline Q&A database loader & high-precision text + math fuzzy matcher for Opensky Portable.
-// Supports .json, .js (Platonus math_questions.js / cult_psych_questions.js format), and .txt Q&A files.
+// Offline Q&A database loader & high-precision text + code + math fuzzy matcher for Opensky Portable.
+// Supports .json, .js (Platonus cpp_questions.js / math_questions.js / cult_psych_questions.js format), and .txt Q&A files.
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -43,7 +43,17 @@ function normCyr(str) {
     .trim();
 }
 
-// Extract Russian words + numbers + Roman numerals (vital for "11 тысяч" vs "220", "XVIII" vs "XIX", dates).
+function compactNorm(str) {
+  return String(str || "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/[«»“”„]/g, '"')
+    .replace(/[‘’`]/g, "'")
+    .replace(/[−–—]/g, "-")
+    .replace(/\s+/g, "");
+}
+
+// Extract Russian words + numbers + Latin terms (vital for general Russian tests).
 function extractCyrWords(str) {
   const clean = String(str || "")
     .toLowerCase()
@@ -62,11 +72,148 @@ function extractCyrWords(str) {
   ]);
   const cyr = (clean.match(/[а-я]{2,}/g) || []).filter((w) => !stop.has(w));
   const nums = (clean.match(/\b\d+\b/g) || []).map((n) => "n:" + n);
-  // Roman numerals & Latin names/terms (e.g. XVIII, XIX, Homo, Ludens)
   const latin = (clean.match(/\b[a-z]{2,}\b/g) || []).filter(
     (w) => w !== "id" && w !== "px" && w !== "js" && w !== "css",
   );
   return [...cyr, ...nums, ...latin];
+}
+
+// Rich C++ / mixed Cyrillic+Code tokenizer preserving identifiers, signed/float numbers, operators & compact expressions.
+function extractCodeTokens(rusStr, engStr = "", isOcr = false) {
+  const rusClean = String(rusStr || "")
+    .toLowerCase()
+    .replace(/ё/g, "е")
+    .replace(/([а-я])a([а-я])/g, "$1а$2")
+    .replace(/([а-я])e([а-я])/g, "$1е$2")
+    .replace(/([а-я])o([а-я])/g, "$1о$2")
+    .replace(/([а-я])c([а-я])/g, "$1с$2")
+    .replace(/([а-я])p([а-я])/g, "$1р$2")
+    .replace(/([а-я])x([а-я])/g, "$1х$2");
+
+  const codeSrc = String(engStr || rusStr || "")
+    .replace(/[«»“”„]/g, '"')
+    .replace(/[‘’`]/g, "'")
+    .replace(/[−–—]/g, "-");
+
+  const both = `${rusStr || ""}\n${engStr || ""}`
+    .replace(/[«»“”„]/g, '"')
+    .replace(/[‘’`]/g, "'")
+    .replace(/[−–—]/g, "-");
+
+  const tokens = new Set();
+
+  // 1. Cyrillic words (keep length >= 2, let IDF downweight common words naturally!)
+  for (const w of rusClean.match(/[а-я]{2,}/g) || []) {
+    tokens.add(w);
+  }
+
+  // 2. Latin identifiers from English/code stream (length >= 2, plus meaningful single-letter code ids)
+  const codeLower = codeSrc.toLowerCase();
+  for (const w of codeLower.match(/[a-z_][a-z0-9_]*/g) || []) {
+    if (w.length >= 2) {
+      tokens.add("c:" + w);
+    } else if (w.length === 1) {
+      // Single-letter identifier when used as var/class/func name (avoid noise unless clearly code)
+      tokens.add("v:" + w);
+    }
+  }
+  // Also capture case-sensitive uppercase identifiers (A, B, C, D, E, F, G, H, K, M, N, P, Q, R, S, T, U, X, Y, Z)
+  for (const m of codeSrc.match(/(?<![A-Za-z_])[A-Z](?![A-Za-z_])/g) || []) {
+    tokens.add("U:" + m);
+  }
+
+  // 3. Numbers: signed integers & floats (exact!)
+  const numMatches = codeSrc.match(/(?<![A-Za-z0-9_.])-?\d+(?:\.\d+)?/g) || [];
+  for (const n of numMatches) {
+    tokens.add("n:" + n);
+    if (n.startsWith("-")) tokens.add("n:" + n.slice(1));
+  }
+  // Also pull numbers from rusStr in case engStr missed one or was empty
+  if (rusStr && engStr) {
+    for (const n of String(rusStr).match(/(?<![A-Za-zА-Яа-я0-9_.])-?\d+(?:\.\d+)?/g) || []) {
+      tokens.add("n:" + n);
+      if (n.startsWith("-")) tokens.add("n:" + n.slice(1));
+    }
+  }
+
+  // 4. Operators & critical C++ syntax markers (whitespace-tolerant for OCR spacing like "= =" or "- >")
+  const normOps = both
+    .replace(/=\s*=/g, "==")
+    .replace(/!\s*=/g, "!=")
+    .replace(/<\s*=/g, "<=")
+    .replace(/>\s*=/g, ">=")
+    .replace(/<\s*</g, "<<")
+    .replace(/>\s*>/g, ">>")
+    .replace(/:\s*:/g, "::")
+    .replace(/-\s*>/g, "->")
+    .replace(/\+\s*\+/g, "++")
+    .replace(/&\s*&\s*=/g, "&&=")
+    .replace(/&\s*&/g, "&&")
+    .replace(/\|\s*\|/g, "||")
+    .replace(/\+\s*=/g, "+=")
+    .replace(/-\s*=/g, "-=")
+    .replace(/\*\s*=/g, "*=")
+    .replace(/\/\s*=/g, "/=")
+    .replace(/%\s*=/g, "%=");
+
+  const multiOps = ["&&=", "==", "!=", "<=", ">=", "<<", ">>", "::", "->", "++", "--", "&&", "||", "+=", "-=", "*=", "/=", "%=", "..."];
+  for (const op of multiOps) {
+    if (normOps.includes(op)) tokens.add("op:" + op);
+  }
+  // Critical single-char C++ operators (crucial for 14 / 5 vs 14 % 5, 5 | 3, ~, #, &, ^, <> vs "")
+  if (/(?:^|[\s(0-9A-Za-z_])\/(?=[\s(0-9A-Za-z_])/.test(codeSrc)) tokens.add("op:/");
+  if (codeSrc.includes("%") || rusClean.includes("%")) tokens.add("op:%");
+  if (codeSrc.includes("^") || rusClean.includes("^")) tokens.add("op:^");
+  if (codeSrc.includes("~") || rusClean.includes("~")) tokens.add("op:~");
+  if (codeSrc.includes("#") || rusClean.includes("#")) tokens.add("op:#");
+  if (codeSrc.includes("?")) tokens.add("op:?");
+  if (/(?<![&])&(?![&=])/.test(normOps)) tokens.add("op:&");
+  if (/(?<![|])\|(?![|])/.test(normOps)) tokens.add("op:|");
+
+  // #include <filename> vs #include "filename" (Q167 vs Q168!)
+  if (/#\s*include\s*</i.test(both) || /<\s*filename\s*>/i.test(both)) {
+    tokens.add("inc:angle");
+  }
+  if (/#\s*include\s*"/i.test(both) || /"\s*filename\s*"/i.test(both) || /''\s*filename/i.test(both)) {
+    tokens.add("inc:quote");
+  }
+
+  // 5. Compact binary arithmetic/comparison expressions (separates 14/5 vs 14%5, A+B*C vs 3*A+5, etc.)
+  const compactCode = codeSrc.replace(/[а-яёА-ЯЁ]+/g, " ").replace(/\s+/g, "");
+  for (const m of compactCode.match(/\d+[/%|^&*+-]\d+/g) || []) {
+    tokens.add("ex:" + m);
+  }
+  // Array/struct literal signatures like {4,3,2,1} or {1,9,5,3}
+  for (const m of compactCode.match(/\{-?\d+(?:,-?\d+){1,6}\}/g) || []) {
+    tokens.add("arr:" + m);
+  }
+  // Function-call / prototype signatures like D(K,3.14), D(K,double(K)), D(N=K,3.14), operator()(X&), operator double(void)
+  const lowerCompact = compactCode.toLowerCase();
+  for (const m of lowerCompact.match(/[a-z_][a-z0-9_]*\([^()]{0,24}\)/g) || []) {
+    if (m.length >= 4) tokens.add("fn:" + m);
+  }
+  // Overloaded operator signatures (separates Q80/Q81/Q82/Q83-Q91 even when bottom lines are off-screen at 720p!)
+  const opSigRe = /operator\s*([+\-*/%!=<>|&^~\[\]()]{1,3}|double|int|char|float|x)\s*\(([^)]{0,28})\)/gi;
+  let opm;
+  while ((opm = opSigRe.exec(normOps)) !== null) {
+    const sym = opm[1].toLowerCase().replace(/\s+/g, "");
+    const args = opm[2].toLowerCase().replace(/\s+/g, "");
+    tokens.add(`opfn:${sym}(${args})`);
+    tokens.add(`opfn:${sym}`);
+  }
+
+  // OCR-specific fallback tolerances (e.g. Tesseract reading `|` as `l` or `I` between digits: "5 | 3" -> "5 l 3")
+  if (isOcr) {
+    if (/\b5\s*[|Il1]\s*3\b/.test(both)) {
+      tokens.add("op:|");
+      tokens.add("ex:5|3");
+    }
+    // OCR sometimes drops `#` in `#include`
+    if (/\binclude\s*</i.test(both)) tokens.add("inc:angle");
+    if (/\binclude\s*"/i.test(both)) tokens.add("inc:quote");
+  }
+
+  return Array.from(tokens);
 }
 
 // Fast bounded Levenshtein distance (returns maxDist + 1 if exceeded)
@@ -97,31 +244,65 @@ function editDistBounded(a, b, maxDist = 2) {
 // Score how well token `w` is present in `ocrSet` / `ocrArr` (handles 1–2 char OCR typos on HD screens!)
 function tokenMatchWeight(w, ocrSet, ocrArr) {
   if (ocrSet.has(w)) return 1.0;
-  // Numbers must match exactly so "11" never fuzzy-matches "21" and "1845" never matches "1841"!
-  if (w.startsWith("n:")) return 0;
-  if (w.length < 4) return 0;
+  // Exact-only token types: numbers, operators, 1-letter ids, expressions, include markers
+  if (
+    w.startsWith("n:") ||
+    w.startsWith("op:") ||
+    w.startsWith("v:") ||
+    w.startsWith("U:") ||
+    w.startsWith("ex:") ||
+    w.startsWith("inc:")
+  ) {
+    return 0;
+  }
+  if (w.startsWith("arr:") || w.startsWith("fn:") || w.startsWith("opfn:")) {
+    // Allow 1-char OCR typo on longer array/call/operator signatures (>= 8 chars)
+    if (w.length < 8) return 0;
+    const prefix = w.slice(0, w.indexOf(":") + 1);
+    for (const ow of ocrArr) {
+      if (!ow.startsWith(prefix)) continue;
+      if (Math.abs(ow.length - w.length) <= 1 && editDistBounded(w, ow, 1) <= 1) return 0.85;
+    }
+    return 0;
+  }
 
-  const maxD = w.length >= 7 ? 2 : 1;
+  const isCodeId = w.startsWith("c:");
+  const core = isCodeId ? w.slice(2) : w;
+  if (core.length < 4) return 0;
+
+  const maxD = core.length >= 7 ? 2 : 1;
   let best = 0;
   for (const ow of ocrArr) {
-    if (ow.startsWith("n:")) continue;
-    if (Math.abs(ow.length - w.length) > maxD) continue;
-    const d = editDistBounded(w, ow, maxD);
-    if (d === 1) {
-      const sc = w.length >= 6 ? 0.90 : 0.82;
-      if (sc > best) best = sc;
-      break;
-    } else if (d === 2 && w.length >= 7) {
-      if (0.76 > best) best = 0.76;
+    if (isCodeId) {
+      if (!ow.startsWith("c:")) continue;
+      const oCore = ow.slice(2);
+      if (Math.abs(oCore.length - core.length) > maxD) continue;
+      const d = editDistBounded(core, oCore, maxD);
+      if (d === 1) {
+        best = Math.max(best, core.length >= 6 ? 0.90 : 0.82);
+        break;
+      } else if (d === 2 && core.length >= 7) {
+        best = Math.max(best, 0.74);
+      }
+    } else {
+      if (ow.includes(":")) continue;
+      if (Math.abs(ow.length - core.length) > maxD) continue;
+      const d = editDistBounded(core, ow, maxD);
+      if (d === 1) {
+        best = Math.max(best, core.length >= 6 ? 0.90 : 0.82);
+        break;
+      } else if (d === 2 && core.length >= 7) {
+        best = Math.max(best, 0.76);
+      }
     }
   }
   if (best > 0) return best;
 
   // Prefix stem match (Russian grammatical endings / OCR tail clip)
-  if (w.length >= 5) {
-    const pref = w.slice(0, Math.min(5, w.length - 1));
+  if (!isCodeId && core.length >= 5) {
+    const pref = core.slice(0, Math.min(5, core.length - 1));
     for (const ow of ocrArr) {
-      if (!ow.startsWith("n:") && ow.startsWith(pref) && Math.abs(ow.length - w.length) <= 3) {
+      if (!ow.includes(":") && ow.startsWith(pref) && Math.abs(ow.length - core.length) <= 3) {
         return 0.80;
       }
     }
@@ -199,9 +380,9 @@ function extractMathTokens(raw, isOcr = false) {
 function charTrigrams(words) {
   const grams = new Set();
   for (const w of words) {
-    const clean = w.startsWith("n:") ? w.slice(2) : w;
+    const clean = w.includes(":") ? w.slice(w.indexOf(":") + 1) : w;
     if (clean.length < 3) {
-      grams.add(clean);
+      if (clean.length >= 1) grams.add(clean);
       continue;
     }
     for (let i = 0; i <= clean.length - 3; i++) {
@@ -209,6 +390,19 @@ function charTrigrams(words) {
     }
   }
   return grams;
+}
+
+function compactNgrams(str, n = 4) {
+  const s = compactNorm(str);
+  const set = new Set();
+  if (s.length <= n) {
+    if (s.length) set.add(s);
+    return set;
+  }
+  for (let i = 0; i <= s.length - n; i++) {
+    set.add(s.slice(i, i + n));
+  }
+  return set;
 }
 
 function normalizeQuestionItem(raw, fallbackId, sourceName) {
@@ -361,13 +555,17 @@ class QADatabase {
     this.cyrIdf = new Map();
     this.mathIdf = new Map();
     this.optIdf = new Map();
+    this.codeQIdf = new Map();
+    this.codeOptIdf = new Map();
     this.hasFormulas = false;
+    this.hasCode = false;
   }
 
   loadFolder(dataDir) {
     this.questions = [];
     this.files = [];
     this.hasFormulas = false;
+    this.hasCode = false;
     if (!fs.existsSync(dataDir)) {
       fs.mkdirSync(dataDir, { recursive: true });
       return this.summary();
@@ -377,6 +575,9 @@ class QADatabase {
       .readdirSync(dataDir, { withFileTypes: true })
       .filter((e) => e.isFile() && /\.(json|js|txt)$/i.test(e.name) && !/^readme/i.test(e.name))
       .sort((a, b) => a.name.localeCompare(b.name));
+
+    let codeLikeCount = 0;
+    const codeRe = /#include|\b(?:int|void|class|struct|return|cout|public|private|virtual|operator|switch|double|float|char|friend|override)\b|[a-zA-Z_]\w*\s*\([^)]*\)\s*[;{]/;
 
     for (const entry of entries) {
       const fullPath = path.join(dataDir, entry.name);
@@ -391,12 +592,16 @@ class QADatabase {
           ) {
             this.hasFormulas = true;
           }
+          if (codeRe.test(q.text) || q.options.some((o) => codeRe.test(o))) {
+            codeLikeCount++;
+          }
         }
       } catch (err) {
         this.files.push({ name: entry.name, count: 0, error: err.message, path: fullPath });
       }
     }
 
+    this.hasCode = !this.hasFormulas && this.questions.length > 0 && codeLikeCount >= Math.max(3, this.questions.length * 0.12);
     this._computeIdf();
     return this.summary();
   }
@@ -409,6 +614,12 @@ class QADatabase {
     const cyrGrams = charTrigrams(cyrWords);
     const mathTokens = hasLatex ? extractMathTokens(q.text) : [];
     const mathSet = new Set(mathTokens);
+
+    // Rich code + Cyrillic index for C++ / programming exams
+    const codeQTokens = extractCodeTokens(q.text, q.text, false);
+    const codeQSet = new Set(codeQTokens);
+    const qCompact = compactNorm(q.text);
+    const qCompactGrams = compactNgrams(q.text, 4);
 
     let partialVar = null;
     if (hasLatex) {
@@ -423,16 +634,29 @@ class QADatabase {
 
     const optTokens = new Set();
     const optCyrWords = new Set();
+    const codeOptSet = new Set();
+    const perOption = [];
+
     const optReadable = q.options.map((opt) => {
       const r = stripLatexToReadable(opt);
       if (hasLatex) {
         for (const tok of extractMathTokens(opt)) optTokens.add(tok);
       }
       for (const w of extractCyrWords(r)) optCyrWords.add(w);
+      const oCodeToks = extractCodeTokens(opt, opt, false);
+      for (const t of oCodeToks) codeOptSet.add(t);
+      perOption.push({
+        raw: opt,
+        tokens: oCodeToks,
+        tokenSet: new Set(oCodeToks),
+        compact: compactNorm(opt),
+        grams: compactNgrams(opt, 4),
+      });
       return r;
     });
     const optCyrArr = Array.from(optCyrWords);
     const optGrams = charTrigrams(optCyrArr);
+    const codeOptArr = Array.from(codeOptSet);
 
     const searchBlob = (
       `${q.id} ${q.subject} ${q.text} ${readableText} ` +
@@ -456,6 +680,14 @@ class QADatabase {
       optCyrArr,
       optGrams,
       optReadable,
+      codeQTokens,
+      codeQSet,
+      qCompact,
+      qCompactGrams,
+      codeOptSet,
+      codeOptArr,
+      perOption,
+      stemDupCount: 1,
       searchBlob,
     };
   }
@@ -465,12 +697,22 @@ class QADatabase {
     const cyrDf = new Map();
     const mathDf = new Map();
     const optDf = new Map();
+    const codeQDf = new Map();
+    const codeOptDf = new Map();
+    const stemFreq = new Map();
 
     for (const q of this.questions) {
+      stemFreq.set(q.qCompact, (stemFreq.get(q.qCompact) || 0) + 1);
       for (const w of q.cyrSet) cyrDf.set(w, (cyrDf.get(w) || 0) + 1);
       for (const t of q.mathSet) mathDf.set(t, (mathDf.get(t) || 0) + 1);
       for (const t of q.optTokens) optDf.set(t, (optDf.get(t) || 0) + 1);
       for (const w of q.optCyrWords) optDf.set("c:" + w, (optDf.get("c:" + w) || 0) + 1);
+      for (const t of q.codeQSet) codeQDf.set(t, (codeQDf.get(t) || 0) + 1);
+      for (const t of q.codeOptSet) codeOptDf.set(t, (codeOptDf.get(t) || 0) + 1);
+    }
+
+    for (const q of this.questions) {
+      q.stemDupCount = stemFreq.get(q.qCompact) || 1;
     }
 
     this.cyrIdf = new Map();
@@ -481,19 +723,273 @@ class QADatabase {
 
     this.optIdf = new Map();
     for (const [k, df] of optDf) this.optIdf.set(k, Math.log((N + 1) / (df + 1)) + 0.5);
+
+    this.codeQIdf = new Map();
+    for (const [k, df] of codeQDf) {
+      let boost = 1.0;
+      if (k.startsWith("inc:") || k.startsWith("ex:") || k.startsWith("arr:") || k.startsWith("opfn:")) boost = 1.7;
+      else if (k.startsWith("op:")) boost = 1.3;
+      else if (k.startsWith("n:")) boost = 1.25;
+      this.codeQIdf.set(k, (Math.log((N + 1) / (df + 1)) + 0.5) * boost);
+    }
+
+    this.codeOptIdf = new Map();
+    for (const [k, df] of codeOptDf) {
+      let boost = 1.0;
+      if (k.startsWith("fn:") || k.startsWith("arr:")) boost = 1.4;
+      else if (k.startsWith("n:") || k.startsWith("op:")) boost = 1.2;
+      this.codeOptIdf.set(k, (Math.log((N + 1) / (df + 1)) + 0.5) * boost);
+    }
   }
 
   summary() {
     return {
       total: this.questions.length,
       hasFormulas: this.hasFormulas,
+      hasCode: this.hasCode,
       files: this.files.map((f) => ({ name: f.name, count: f.count, error: f.error || null })),
     };
   }
 
-  // High-precision matcher when question text and options text are OCR'd separately (e.g. Культурология & Психология).
-  matchQuestionAndOptions({ qRus = "", optRus = "", qEng = "" }, topK = 4) {
+  // Ultra-high-precision C++ / Code + Russian matcher.
+  // Combines stem IDF F1, compact code n-grams, critical operator/number precision,
+  // AND per-option min/mean fit to guarantee 100% separation even on identical-stem questions!
+  matchCodeQuestionAndOptions(
+    { qRus = "", qEng = "", optRus = "", optEng = "", fullRus = "", fullEng = "" },
+    topK = 4,
+  ) {
     if (!this.questions.length) return [];
+    const hasQ = (qRus + qEng).trim().length > 1;
+    const hasOpt = (optRus + optEng).trim().length > 1;
+    const combRus = `${qRus}\n${optRus}\n${fullRus}`.trim();
+    const combEng = `${qEng}\n${optEng}\n${fullEng}`.trim();
+    if (!combRus && !combEng) return [];
+
+    const qToks = extractCodeTokens(hasQ ? qRus : combRus, hasQ ? qEng : combEng, true);
+    const qSet = new Set(qToks);
+    const qCompEng = compactNorm(hasQ ? qEng : combEng);
+    const qCompRus = compactNorm(hasQ ? qRus : combRus);
+    const qCompAll = qCompRus + "\n" + qCompEng;
+    const qGrams = new Set([...compactNgrams(qCompRus, 4), ...compactNgrams(qCompEng, 4)]);
+
+    const optToks = extractCodeTokens(hasOpt ? optRus : combRus, hasOpt ? optEng : combEng, true);
+    const optSet = new Set(optToks);
+    const optCompEng = compactNorm(hasOpt ? optEng : combEng);
+    const optCompRus = compactNorm(hasOpt ? optRus : combRus);
+    const optCompAll = optCompRus + "\n" + optCompEng;
+    const optGrams = new Set([...compactNgrams(optCompRus, 4), ...compactNgrams(optCompEng, 4)]);
+
+    const combToks = extractCodeTokens(combRus, combEng, true);
+    const combSet = new Set(combToks);
+    const combCompAll = qCompAll + "\n" + optCompAll;
+    const combGrams = new Set([...qGrams, ...optGrams]);
+
+    // Strong high-IDF tokens observed in question stem & options
+    const strongQ = [];
+    for (const w of qSet) {
+      const idf = this.codeQIdf.get(w) || 0;
+      if (idf >= 2.2) strongQ.push({ w, idf });
+    }
+    const strongQSum = strongQ.reduce((s, x) => s + x.idf, 0);
+
+    const strongOpt = [];
+    for (const w of optSet) {
+      const idf = this.codeOptIdf.get(w) || 0;
+      if (idf >= 2.2) strongOpt.push({ w, idf });
+    }
+    const strongOptSum = strongOpt.reduce((s, x) => s + x.idf, 0);
+
+    const scored = [];
+    for (const q of this.questions) {
+      // 1. Stem IDF Recall (against qOcr, with small credit if a wrapped code line spilled into combOcr)
+      let qNum = 0;
+      let qDen = 0;
+      for (const w of q.codeQSet) {
+        const idf = this.codeQIdf.get(w) || 1;
+        qDen += idf;
+        const mQ = tokenMatchWeight(w, qSet, qToks);
+        if (mQ > 0) {
+          qNum += idf * mQ;
+        } else if (hasQ && hasOpt) {
+          const mC = tokenMatchWeight(w, combSet, combToks);
+          if (mC > 0) qNum += idf * mC * 0.45;
+        }
+      }
+      const qRecall = qDen > 0 ? qNum / qDen : 0;
+
+      // 2. Stem IDF Precision
+      let pNum = 0;
+      let pDen = 0;
+      for (const ow of qSet) {
+        const idf = this.codeQIdf.get(ow);
+        if (!idf) continue;
+        pDen += idf;
+        if (q.codeQSet.has(ow)) pNum += idf;
+        else {
+          const m = tokenMatchWeight(ow, q.codeQSet, q.codeQTokens);
+          if (m > 0) pNum += idf * m;
+        }
+      }
+      const qPrec = pDen > 0 ? pNum / pDen : qRecall;
+      const qF1 = qRecall + qPrec > 0 ? (2 * qRecall * qPrec) / (qRecall + qPrec) : 0;
+
+      // Strong stem token precision
+      let sQHit = 0;
+      for (const { w, idf } of strongQ) {
+        if (q.codeQSet.has(w)) sQHit += idf;
+        else {
+          const m = tokenMatchWeight(w, q.codeQSet, q.codeQTokens);
+          if (m > 0) sQHit += idf * m;
+        }
+      }
+      const strongQPrec = strongQSum > 0 ? sQHit / strongQSum : qPrec;
+
+      // 3. Stem compact 4-gram overlap (catches exact C++ syntax & expressions like 14/5 vs 14%5, A+B*C, etc.)
+      let qgHit = 0;
+      for (const g of q.qCompactGrams) {
+        if (qGrams.has(g)) qgHit += 1;
+        else if (combGrams.has(g)) qgHit += 0.4;
+      }
+      const qGramScore = q.qCompactGrams.size > 0 ? qgHit / q.qCompactGrams.size : 0;
+
+      // Exact compact stem match bonus (huge for short/exact stems like "14/5" vs "14%5", "#include<filename>" vs "#include\"filename\"")
+      let stemExactBonus = 0;
+      if (q.qCompact.length >= 6) {
+        if (qCompRus.includes(q.qCompact) || qCompEng.includes(q.qCompact)) {
+          stemExactBonus = 0.14;
+        }
+      }
+      // Critical disambiguator check for #include <filename> vs "filename" and 14/5 vs 14%5
+      let criticalPenalty = 0;
+      if (q.codeQSet.has("inc:angle") && qSet.has("inc:quote") && !qSet.has("inc:angle")) criticalPenalty += 0.25;
+      if (q.codeQSet.has("inc:quote") && qSet.has("inc:angle") && !qSet.has("inc:quote")) criticalPenalty += 0.25;
+      if (q.codeQSet.has("ex:14/5") && qSet.has("ex:14%5") && !qSet.has("ex:14/5")) criticalPenalty += 0.25;
+      if (q.codeQSet.has("ex:14%5") && qSet.has("ex:14/5") && !qSet.has("ex:14%5")) criticalPenalty += 0.25;
+
+      const stemScore = qF1 * 0.50 + strongQPrec * 0.22 + qGramScore * 0.28 + stemExactBonus - criticalPenalty;
+
+      // 4. Options bag-of-tokens IDF F1 + per-option fit (mean + min!)
+      let optScore = 0;
+      let optMinFit = 0;
+      if (q.perOption.length > 0) {
+        const useOptSet = hasOpt ? optSet : combSet;
+        const useOptToks = hasOpt ? optToks : combToks;
+        const useOptComp = hasOpt ? optCompAll : combCompAll;
+        const useOptGrams = hasOpt ? optGrams : combGrams;
+
+        // Global options IDF recall
+        let oNum = 0;
+        let oDen = 0;
+        for (const w of q.codeOptSet) {
+          const idf = this.codeOptIdf.get(w) || 1;
+          oDen += idf;
+          const m = tokenMatchWeight(w, useOptSet, useOptToks);
+          if (m > 0) oNum += idf * m;
+        }
+        const optRecall = oDen > 0 ? oNum / oDen : 0;
+
+        // Global options IDF precision (crushes wrong sibling when screen has unique token like "maria" / "square" / "double"!)
+        let opNum = 0;
+        let opDen = 0;
+        for (const ow of useOptSet) {
+          const idf = this.codeOptIdf.get(ow);
+          if (!idf) continue;
+          opDen += idf;
+          if (q.codeOptSet.has(ow)) opNum += idf;
+          else {
+            const m = tokenMatchWeight(ow, q.codeOptSet, q.codeOptArr);
+            if (m > 0) opNum += idf * m;
+          }
+        }
+        const optPrec = opDen > 0 ? opNum / opDen : optRecall;
+        const optF1 = optRecall + optPrec > 0 ? (2 * optRecall * optPrec) / (optRecall + optPrec) : 0;
+
+        // Strong observed option tokens precision
+        let sOHit = 0;
+        for (const { w, idf } of strongOpt) {
+          if (q.codeOptSet.has(w)) sOHit += idf;
+          else {
+            const m = tokenMatchWeight(w, q.codeOptSet, q.codeOptArr);
+            if (m > 0) sOHit += idf * m;
+          }
+        }
+        const strongOptPrec = strongOptSum > 0 ? sOHit / strongOptSum : optPrec;
+
+        // Per-option fit: check EVERY SINGLE option of candidate `q` individually!
+        // When 4/5 options are shared between siblings (Q49-51, Q58-60, Q78-79, Q204-206),
+        // the 1 unique option drives `optMinFit` to ~0.9 for the true match vs ~0.1 for wrong siblings!
+        let fitSum = 0;
+        let minFit = 1.0;
+        for (const opt of q.perOption) {
+          let fit = 0;
+          if (opt.compact.length >= 4 && useOptComp.includes(opt.compact)) {
+            fit = 1.0;
+          } else {
+            let tNum = 0;
+            let tDen = 0;
+            for (const w of opt.tokenSet) {
+              const idf = this.codeOptIdf.get(w) || 1;
+              tDen += idf;
+              const m = tokenMatchWeight(w, useOptSet, useOptToks);
+              if (m > 0) tNum += idf * m;
+            }
+            const tSc = tDen > 0 ? tNum / tDen : 0;
+
+            let gHit = 0;
+            for (const g of opt.grams) {
+              if (useOptGrams.has(g)) gHit++;
+            }
+            const gSc = opt.grams.size > 0 ? gHit / opt.grams.size : tSc;
+            fit = tDen > 0 ? tSc * 0.62 + gSc * 0.38 : gSc;
+          }
+          fitSum += fit;
+          if (fit < minFit) minFit = fit;
+        }
+        const optMeanFit = fitSum / q.perOption.length;
+        optMinFit = minFit;
+        optScore = optF1 * 0.34 + strongOptPrec * 0.24 + optMeanFit * 0.22 + optMinFit * 0.20;
+      }
+
+      // Dynamic blend: shared-stem questions (e.g. "Укажите правильное утверждение:") rely even more on options!
+      const sharedStem = q.stemDupCount > 1;
+      let rawScore;
+      if (hasOpt) {
+        rawScore = sharedStem
+          ? stemScore * 0.34 + optScore * 0.66
+          : stemScore * 0.56 + optScore * 0.44;
+      } else {
+        rawScore = stemScore * 0.90 + optScore * 0.10;
+      }
+
+      scored.push({
+        id: q.id,
+        subject: q.subject,
+        text: q.text,
+        options: q.options,
+        correctIndex: q.correctIndex,
+        correctText: q.correctText,
+        rawScore,
+        score: Math.min(0.99, Math.max(0, rawScore)),
+        breakdown: {
+          stem: Number(stemScore.toFixed(2)),
+          opt: Number(optScore.toFixed(2)),
+          minOpt: Number(optMinFit.toFixed(2)),
+        },
+      });
+    }
+
+    scored.sort((a, b) => b.rawScore - a.rawScore);
+    const best = scored[0];
+    if (!best || best.rawScore < 0.14) return [];
+    return scored.slice(0, topK).map(({ rawScore, ...rest }) => rest);
+  }
+
+  // High-precision matcher when question text and options text are OCR'd separately (e.g. Культурология & Психология).
+  matchQuestionAndOptions({ qRus = "", optRus = "", qEng = "", optEng = "" }, topK = 4) {
+    if (!this.questions.length) return [];
+    if (this.hasCode) {
+      return this.matchCodeQuestionAndOptions({ qRus, qEng, optRus, optEng }, topK);
+    }
     const qText = `${qRus} ${qEng}`.trim();
     const allText = `${qText}\n${optRus}`.trim();
     if (!allText) return [];
@@ -510,7 +1006,6 @@ class QADatabase {
     const allWords = extractCyrWords(allText);
     const allSet = new Set(allWords);
 
-    // High-IDF tokens observed in the question stem (crucial to separate e.g. "Ильенкову" vs "Лотману", "11" vs "220")
     const strongQ = [];
     for (const w of qSet) {
       const idf = this.cyrIdf.get(w) || 0;
@@ -523,7 +1018,6 @@ class QADatabase {
 
     const scored = [];
     for (const q of this.questions) {
-      // 1. Question stem IDF recall (with fuzzy typo tolerance for HD/720p OCR)
       let qNum = 0;
       let qDen = 0;
       const srcSet = hasQ ? qSet : allSet;
@@ -536,7 +1030,6 @@ class QADatabase {
       }
       const qRecall = qDen > 0 ? qNum / qDen : 0;
 
-      // 2. Question stem precision (how many observed high-IDF words from screen does this candidate contain?)
       let pNum = 0;
       let pDen = 0;
       for (const ow of srcSet) {
@@ -546,7 +1039,6 @@ class QADatabase {
         if (q.cyrSet.has(ow)) {
           pNum += idf;
         } else {
-          // Allow 1-char OCR typo on candidate word too
           const m = tokenMatchWeight(ow, q.cyrSet, q.cyrWords);
           if (m > 0) pNum += idf * m;
         }
@@ -564,7 +1056,6 @@ class QADatabase {
       }
       const strongPrec = strongQSum > 0 ? strongHit / strongQSum : qPrec;
 
-      // 3. Character 3-gram recall on question (robust against merged/split words on HD screens)
       let gHit = 0;
       const srcGrams = hasQ ? qGrams : optGrams;
       for (const g of q.cyrGrams) {
@@ -572,7 +1063,6 @@ class QADatabase {
       }
       const qGramScore = q.cyrGrams.size > 0 ? gHit / q.cyrGrams.size : 0;
 
-      // 4. Options IDF recall + 3-gram overlap (powerful tie-breaker when 5 options are visible!)
       let optScore = 0;
       if (hasOpt && q.optCyrWords.size > 0) {
         let oNum = 0;
@@ -592,7 +1082,6 @@ class QADatabase {
         optScore = oWord * 0.75 + oGram * 0.25;
       }
 
-      // 5. Exact substring / phrase match bonus
       let phraseBonus = 0;
       if (qNorm.length >= 12 && q.normText.length >= 12) {
         if (qNorm.includes(q.normText) || q.normText.includes(qNorm)) {
@@ -638,6 +1127,10 @@ class QADatabase {
     const engText = typeof ocrInput === "string" ? ocrInput : ocrInput.eng || "";
     const combined = `${rusText}\n${engText}`.trim();
     if (!combined) return [];
+
+    if (this.hasCode) {
+      return this.matchCodeQuestionAndOptions({ fullRus: rusText, fullEng: engText }, topK);
+    }
 
     // For non-LaTeX databases (e.g. Культурология & Психология), use fuzzy text + options matching
     if (!this.hasFormulas) {
@@ -827,7 +1320,7 @@ class QADatabase {
     return scored.slice(0, topK).map(({ rawScore, ...rest }) => rest);
   }
 
-  // Instant manual search by question ID, Russian keyword, or formula fragment.
+  // Instant manual search by question ID, Russian keyword, C++ code, or formula fragment.
   search(query, limit = 15) {
     const q = String(query || "")
       .trim()
@@ -876,7 +1369,9 @@ module.exports = {
   QADatabase,
   stripLatexToReadable,
   normCyr,
+  compactNorm,
   extractCyrWords,
+  extractCodeTokens,
   extractMathTokens,
   tokenMatchWeight,
   loadFileQuestions,

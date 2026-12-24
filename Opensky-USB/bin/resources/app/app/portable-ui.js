@@ -41,19 +41,27 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
-// Render inline $...$ LaTeX formulas offline via bundled KaTeX
+// Render inline $...$ LaTeX formulas offline via bundled KaTeX (and safely preserve C++ code newlines & < >)
 function renderMath(str) {
   const s = String(str || "");
-  if (!window.katex || typeof window.katex.renderToString !== "function") {
-    return escapeHtml(s);
+  const hasMath = /\$[^$]+\$/.test(s);
+  if (!hasMath || !window.katex || typeof window.katex.renderToString !== "function") {
+    return escapeHtml(s).replace(/\n/g, "<br>");
   }
-  return s.replace(/\$([^$]+)\$/g, (_, tex) => {
-    try {
-      return window.katex.renderToString(tex, { throwOnError: false, displayMode: false });
-    } catch {
-      return escapeHtml(tex);
-    }
-  });
+  return s
+    .split(/(\$[^$]+\$)/g)
+    .map((part) => {
+      if (part.startsWith("$") && part.endsWith("$") && part.length > 2) {
+        const tex = part.slice(1, -1);
+        try {
+          return window.katex.renderToString(tex, { throwOnError: false, displayMode: false });
+        } catch {
+          return escapeHtml(tex);
+        }
+      }
+      return escapeHtml(part).replace(/\n/g, "<br>");
+    })
+    .join("");
 }
 
 function formatHotkeyLabel(acc) {

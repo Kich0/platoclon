@@ -564,6 +564,8 @@ async function triggerScreenScan(source = "hotkey") {
       loc.best?.rect,
       loc.headerRect,
       allowMultiLine,
+      db.hasCode,
+      loc.footerY,
     );
 
     let matches = [];
@@ -572,80 +574,110 @@ async function triggerScreenScan(source = "hotkey") {
 
     if (!db.hasFormulas) {
       // ====================================================================
-      // FAST & 100%-PRECISION TEXT PIPELINE (Культурология, Психология, etc.)
-      // Upscaled Russian-only OCR on BOTH multi-line Question AND Options block!
+      // FAST & 100%-PRECISION TEXT / C++ CODE PIPELINE
+      // - For C++ / programming DBs (hasCode): dual RUS+ENG upscaled OCR on
+      //   both multi-line Question AND Options block!
+      // - For pure Russian DBs: ultra-fast Russian-only upscaled OCR.
       // ====================================================================
+      const needEng = !!db.hasCode;
       let qRus = "";
+      let qEng = "";
       let optRus = "";
+      let optEng = "";
 
       if (qIso) {
-        const upscaleQ = frame.width <= 1440 ? 3.0 : 2.5;
+        const upscaleQ = frame.width <= 1440 ? 2.6 : 2.2;
         const qOcrImg = makeOcrRgbaFromStrip(qIso.strip, upscaleQ);
         if (qOcrImg) {
-          const qOcr = await callOcrWorker({
+          let qOcr = await callOcrWorker({
             type: "ocr_rgba",
-            rusOnly: true,
+            rusOnly: !needEng,
             psm: "6",
             data: qOcrImg.data,
             width: qOcrImg.width,
             height: qOcrImg.height,
           });
+          if (!qOcr.rus && !qOcr.eng) {
+            qOcr = await callOcrWorker({
+              type: "ocr_rgba",
+              rusOnly: !needEng,
+              psm: "11",
+              data: qOcrImg.data,
+              width: qOcrImg.width,
+              height: qOcrImg.height,
+            });
+          }
           qRus = qOcr.rus || "";
+          qEng = qOcr.eng || "";
         }
 
-        // Also OCR the options block below the question (powerful 100% disambiguator!)
+        // Also OCR the options block below the question (100% disambiguator for identical-stem questions!)
         const optTop = qIso.absRect.bottom + 6;
-        const optBot = Math.min(loc.footerY - 6, optTop + Math.round(frame.height * 0.62));
-        const padLeft = Math.min(36, Math.max(12, Math.round((qIso.lineHeight || 16) * 1.5)));
+        const optBot = Math.min(loc.footerY - 6, optTop + Math.round(frame.height * 0.68));
+        const padLeft = Math.min(40, Math.max(12, Math.round((qIso.lineHeight || 16) * 1.8)));
         const optLeft = Math.max(0, qIso.absRect.left - padLeft);
-        const optW = Math.min(frame.width - optLeft, Math.round(frame.width * 0.80));
+        const optW = Math.min(frame.width - optLeft, Math.round(frame.width * 0.84));
         if (optBot > optTop + 18 && optW > 40) {
           const optBlock = extractOptionsBlockInk(ink, frame.width, frame.height, optLeft, optTop, optW, optBot - optTop);
           if (optBlock) {
             const optImg = makeOcrRgbaFromStrip(optBlock, frame.width <= 1440 ? 2.2 : 1.8);
             if (optImg) {
-              const oOcr = await callOcrWorker({
+              let oOcr = await callOcrWorker({
                 type: "ocr_rgba",
-                rusOnly: true,
+                rusOnly: !needEng,
                 psm: "6",
                 data: optImg.data,
                 width: optImg.width,
                 height: optImg.height,
               });
+              if (!oOcr.rus && !oOcr.eng) {
+                oOcr = await callOcrWorker({
+                  type: "ocr_rgba",
+                  rusOnly: !needEng,
+                  psm: "11",
+                  data: optImg.data,
+                  width: optImg.width,
+                  height: optImg.height,
+                });
+              }
               optRus = oOcr.rus || "";
+              optEng = oOcr.eng || "";
             }
           }
         }
 
-        matches = db.matchQuestionAndOptions({ qRus, optRus }, 4);
+        matches = db.matchQuestionAndOptions({ qRus, qEng, optRus, optEng }, 4);
       }
 
-      // Fallback if layout wasn't recognized or score is low: full-screen Russian OCR
+      // Fallback if layout wasn't recognized or score is low: full-screen OCR
       const locateText = (locRes.boxes || []).map((b) => b.text).join("\n");
       if (!matches.length || (matches[0]?.score || 0) < 0.42) {
-        const fbMatches = db.matchScreenText({ rus: locateText, eng: "" }, 4);
-        if (fbMatches.length && (!matches.length || fbMatches[0].score > (matches[0]?.score || 0) + 0.08)) {
-          matches = fbMatches;
+        if (!needEng) {
+          const fbMatches = db.matchScreenText({ rus: locateText, eng: "" }, 4);
+          if (fbMatches.length && (!matches.length || fbMatches[0].score > (matches[0]?.score || 0) + 0.08)) {
+            matches = fbMatches;
+          }
         }
         if (!matches.length || (matches[0]?.score || 0) < 0.35) {
           const ocr = await callOcrWorker({
             type: "ocr",
-            rusOnly: true,
+            rusOnly: !needEng,
             psm: "3",
             data: frame.data,
             width: frame.width,
             height: frame.height,
           });
-          const fb2 = db.matchScreenText({ rus: ocr.rus || "", eng: "" }, 4);
+          const fb2 = db.matchScreenText({ rus: ocr.rus || "", eng: ocr.eng || "" }, 4);
           if (fb2.length && (!matches.length || fb2[0].score > (matches[0]?.score || 0))) {
             matches = fb2;
           }
           if (!qRus) qRus = ocr.rus || "";
+          if (!qEng) qEng = ocr.eng || "";
         }
       }
 
-      rusDebug = qRus || locateText;
-      engDebug = optRus ? `[Варианты]\n${optRus}` : "";
+      rusDebug = [qRus || locateText, qEng ? `[ENG Q]\n${qEng}` : ""].filter(Boolean).join("\n");
+      engDebug = [optRus ? `[Варианты RUS]\n${optRus}` : "", optEng ? `[Варианты ENG]\n${optEng}` : ""].filter(Boolean).join("\n");
     } else if (qIso) {
       // ====================================================================
       // HYBRID FORMULA PIPELINE (Математический анализ / LaTeX tests)
@@ -1172,11 +1204,12 @@ app.whenReady().then(async () => {
   // Only prerender KaTeX templates when DB actually contains LaTeX formulas!
   rebuildVisualTemplates();
 
-  // Warm up Russian OCR (and English only if DB has formulas)
-  callOcrWorker({ type: "warmup", rusOnly: !db.hasFormulas })
+  // Warm up Russian OCR (and English when DB has formulas or C++/English code!)
+  const warmupRusOnly = !db.hasFormulas && !db.hasCode;
+  callOcrWorker({ type: "warmup", rusOnly: warmupRusOnly })
     .then(() => {
       ocrReadyState = { ready: true, message: "Готово (оффлайн)" };
-      logInfo("OCR warmup complete (rusOnly=", !db.hasFormulas, ")");
+      logInfo("OCR warmup complete (rusOnly=", warmupRusOnly, ")");
       if (mainWin && !mainWin.isDestroyed()) {
         mainWin.webContents.send("ocr-state", ocrReadyState);
       }

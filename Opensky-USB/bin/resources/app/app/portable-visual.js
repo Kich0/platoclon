@@ -1,6 +1,6 @@
 // Offline visual layout segmentation + KaTeX formula & option template matcher.
 // Resolution-adaptive across HD (1280x720 / 1366x768), Full HD (1920x1080), and 4K HiDPI.
-const { extractCyrWords, extractMathTokens, tokenMatchWeight } = require("./portable-qa");
+const { extractCyrWords, extractCodeTokens, extractMathTokens, tokenMatchWeight } = require("./portable-qa");
 
 const TMPL_FONT_PX = 20;
 
@@ -370,7 +370,9 @@ function compareOptionStrips(screenRaw, candRaw, H = 26) {
 // Locate question anchor box & footer boundary from PSM 11 line boxes
 function locateQuestionBox(boxes, W, H, db) {
   const ignoreRe =
-    /дисциплина|время\s+тестирования|вид\s+контроля|вы\s+ответили|карта\s+сайта|показать\s+все|завершить|platonus|©|\d{2}:\d{2}:\d{2}|вопрос\s+\d+\s+из|обучение|экзамен|карточки|навигация/i;
+    /дисциплина|время\s+тестирования|вид\s+контроля|вы\s+ответили|карта\s+сайта|показать\s+все|завершить|platonus|©|2006-20\d\d|\d{2}:\d{2}:\d{2}|вопрос\s+\d+\s+из|обучение|экзамен|карточки|навигация|п[еәэ]н:|тест[иі]леу|ба[кқ]ылау|барлы[кқ]\s+с[уұү]ра[кқ]|жауап\s+берд/i;
+  const headerRe =
+    /вопрос\s*[№#]|с[уұүыоа]ра[кқ]\s*[№#]|question\s*#?\d|вопрос\s+\d+\s+из/i;
   let headerRect = null;
   let footerY = H;
   let best = null;
@@ -379,20 +381,45 @@ function locateQuestionBox(boxes, W, H, db) {
   for (const b of boxes) {
     const t = (b.text || "").trim();
     if (!t) continue;
-    if (/вопрос\s*№|вопрос\s*#|сұрақ\s*№|question\s*#?\d|вопрос\s+\d+\s+из/i.test(t)) {
+    if (headerRe.test(t)) {
       if (!headerRect || b.rect.top < headerRect.top) headerRect = b.rect;
     }
-    if (/завершить|аяқтау|предыдущ|следующ|алдыңғы|келесі|навигация\s+по\s+вопросам|platonus|©/i.test(t) && b.rect.top > H * 0.35) {
+    if (
+      t.length < 60 &&
+      b.rect.top > H * 0.45 &&
+      (/завершить|ая[кқ]та|навигация\s+по\s+вопросам|platonus\s+v|2006-20\d\d/i.test(t) ||
+        (b.rect.top > H * 0.75 && /©|build#|\b26\.12\b/i.test(t)) ||
+        /^\s*(?:предыдущ(?:ий|ая)?|следующ(?:ий|ая)?|алдыңғы|келесі|дальше)\s*$/i.test(t))
+    ) {
       footerY = Math.min(footerY, b.rect.top);
     }
   }
 
   const maxHeaderDist = Math.max(110, Math.round(H * 0.16));
 
+  // When a Platonus question header ("Вопрос №" / "Сұрақ №" / "Сурак №" / "Question #") is visible,
+  // the VERY FIRST non-ignored text line immediately below it is ALWAYS the start of the question!
+  if (headerRect) {
+    let topBox = null;
+    for (const b of boxes) {
+      const t = (b.text || "").trim();
+      if (!t || ignoreRe.test(t) || headerRe.test(t)) continue;
+      if (b.rect.top < headerRect.bottom - 2) continue;
+      if (b.rect.top >= footerY) continue;
+      if (b.rect.top > headerRect.bottom + maxHeaderDist) continue;
+      if (b.rect.left < headerRect.left - Math.max(120, Math.round(W * 0.12))) continue;
+      if (!topBox || b.rect.top < topBox.rect.top - 4) {
+        topBox = b;
+      }
+    }
+    if (topBox) {
+      return { best: topBox, bestScore: 10, headerRect, footerY };
+    }
+  }
+
   for (const b of boxes) {
     const t = (b.text || "").trim();
-    if (!t || ignoreRe.test(t)) continue;
-    if (/вопрос\s*№|вопрос\s*#|сұрақ\s*№|question\s*#?\d/i.test(t)) continue;
+    if (!t || ignoreRe.test(t) || headerRe.test(t)) continue;
     if (headerRect && b.rect.top < headerRect.bottom) continue;
     if (b.rect.top >= footerY) continue;
     const words = extractCyrWords(t);
@@ -400,6 +427,12 @@ function locateQuestionBox(boxes, W, H, db) {
     for (const w of words) {
       const idf = db.cyrIdf.get(w);
       if (idf) sc += idf;
+    }
+    if (db.hasCode) {
+      for (const w of extractCodeTokens(t, t, true)) {
+        const idf = db.codeQIdf?.get(w);
+        if (idf) sc += idf * 0.7;
+      }
     }
     if (headerRect && b.rect.top > headerRect.bottom && b.rect.top < headerRect.bottom + maxHeaderDist) {
       sc += 6.0;
@@ -415,9 +448,9 @@ function locateQuestionBox(boxes, W, H, db) {
   return { best, bestScore, headerRect, footerY };
 }
 
-// Isolate the full question ink strip (including multi-line wrapped questions on HD 1280x720!)
+// Isolate the full question ink strip (including multi-line wrapped questions & C++ code blocks!)
 // while cleanly stopping before option 1.
-function isolateQuestionStrip(ink, W, H, seedRect, headerRect, allowMultiLine = true) {
+function isolateQuestionStrip(ink, W, H, seedRect, headerRect, allowMultiLine = true, isCodeMode = false, footerY = H) {
   const anchorLeft = seedRect
     ? seedRect.left
     : headerRect
@@ -429,19 +462,24 @@ function isolateQuestionStrip(ink, W, H, seedRect, headerRect, allowMultiLine = 
       ? Math.max(10, Math.min(40, headerRect.bottom - headerRect.top))
       : Math.max(12, Math.round(H / 54));
 
-  const leftMargin = Math.min(24, Math.max(10, Math.round(estLineH * 1.1)));
+  const leftMargin = Math.min(28, Math.max(12, Math.round(estLineH * 1.2)));
   const xLeft = Math.max(0, anchorLeft - leftMargin);
-  const xRight = Math.min(W, xLeft + Math.round(W * 0.80));
+  const xRight = Math.min(W, xLeft + Math.round(W * 0.84));
 
   let ySearchTop;
   let ySearchBot;
   let seedMidY;
 
-  const downSpan = allowMultiLine ? Math.max(160, Math.round(H * 0.28)) : Math.max(80, Math.round(estLineH * 4));
+  const downSpan = isCodeMode
+    ? Math.max(260, Math.round(H * 0.65))
+    : allowMultiLine
+      ? Math.max(160, Math.round(H * 0.28))
+      : Math.max(80, Math.round(estLineH * 4));
+  const hardBot = Math.min(H, footerY > 0 ? footerY - 4 : H);
 
   if (seedRect) {
     ySearchTop = Math.max(headerRect ? headerRect.bottom + 4 : 0, seedRect.top - Math.max(36, Math.round(estLineH * 2.5)));
-    ySearchBot = Math.min(H, seedRect.bottom + downSpan);
+    ySearchBot = Math.min(hardBot, seedRect.bottom + downSpan);
     seedMidY = Math.max(
       0,
       Math.min(
@@ -451,11 +489,12 @@ function isolateQuestionStrip(ink, W, H, seedRect, headerRect, allowMultiLine = 
     );
   } else if (headerRect) {
     ySearchTop = Math.min(H - 1, headerRect.bottom + 4);
-    ySearchBot = Math.min(H, ySearchTop + Math.max(180, downSpan));
+    ySearchBot = Math.min(hardBot, ySearchTop + Math.max(180, downSpan));
     seedMidY = -1;
   } else {
     return null;
   }
+  if (ySearchBot <= ySearchTop + 8) return null;
 
   let sub = cropInkSub(ink, W, H, xLeft, ySearchTop, xRight - xLeft, ySearchBot - ySearchTop);
   sub = trimSolidLeftBar(sub, 48);
@@ -536,9 +575,12 @@ function isolateQuestionStrip(ink, W, H, seedRect, headerRect, allowMultiLine = 
     const c0W = c0End - minX;
     const gap0 = c1Start - c0End;
     const lh = line.y1 - line.y0 + 1;
-    // A radio circle is ~square (width ~0.7..1.7 * lineH) followed by clear whitespace gap (>= 6px)
-    if (c1Start < colC.length && c0W >= 9 && c0W <= Math.max(24, lh * 1.8) && gap0 >= Math.max(6, Math.round(lh * 0.45))) {
-      // Also verify it's not a short Cyrillic word like "В " (width < 10px) — radio circles are tall/round
+    // A radio circle is ~square (width ~0.7..1.7 * lineH) followed by a WIDE gap (>= 10px in code mode so "for (" is never mistaken for a radio circle!)
+    const minRadioGap = isCodeMode
+      ? Math.max(10, Math.round(lh * 0.72))
+      : Math.max(6, Math.round(lh * 0.45));
+    if (c1Start < colC.length && c0W >= 9 && c0W <= Math.max(24, lh * 1.8) && gap0 >= minRadioGap) {
+      // Also verify it's not a short word — radio circles are tall & ~square
       let hSpan = 0;
       for (let y = line.y0; y <= line.y1; y++) {
         let rowHas = false;
@@ -546,10 +588,10 @@ function isolateQuestionStrip(ink, W, H, seedRect, headerRect, allowMultiLine = 
         for (let x = minX; x < c0End; x++) if (sub.data[row + x] >= 25) { rowHas = true; break; }
         if (rowHas) hSpan++;
       }
-      if (hSpan >= 10 && Math.abs(c0W - hSpan) <= 6) return true;
+      if (hSpan >= 10 && Math.abs(c0W - hSpan) <= 5) return true;
     }
-    // Or strongly indented compared to question line
-    if (firstLineMinX !== null && minX > firstLineMinX + Math.max(18, estLineH * 1.4)) return true;
+    // Strongly indented lines in non-code text signal option bullets; in C++ code, indentation is normal!
+    if (!isCodeMode && firstLineMinX !== null && minX > firstLineMinX + Math.max(18, estLineH * 1.4)) return true;
     return false;
   };
 
@@ -568,9 +610,13 @@ function isolateQuestionStrip(ink, W, H, seedRect, headerRect, allowMultiLine = 
     }
   }
 
-  // Max gap between wrapped lines of the SAME paragraph (smaller than paragraph->option gap)
+  // Max gap between wrapped lines of the SAME paragraph (smaller than paragraph->option gap ~30-40px in Platonus)
   const refH = Math.max(10, lines[seedIdx].y1 - lines[seedIdx].y0 + 1);
-  const wrapGapMax = allowMultiLine ? Math.max(11, Math.round(refH * 0.85)) : Math.max(6, Math.round(refH * 0.45));
+  const wrapGapMax = isCodeMode
+    ? Math.max(18, Math.round(refH * 1.35))
+    : allowMultiLine
+      ? Math.max(11, Math.round(refH * 0.85))
+      : Math.max(6, Math.round(refH * 0.45));
 
   // Expand UP to capture earlier wrapped lines of the same question paragraph
   while (qLineStart > 0) {
@@ -579,14 +625,14 @@ function isolateQuestionStrip(ink, W, H, seedRect, headerRect, allowMultiLine = 
     else break;
   }
 
-  // Expand DOWN to capture wrapped lines of the same question paragraph (stop at option gap or radio circle)
+  // Expand DOWN to capture wrapped lines / multi-line C++ code of the same question (stop at option gap or radio circle)
   if (allowMultiLine) {
-    const maxLines = 5;
+    const maxLines = isCodeMode ? 28 : 5;
     while (qLineEnd + 1 < lines.length && qLineEnd - qLineStart + 1 < maxLines) {
       const next = lines[qLineEnd + 1];
       const gap = next.y0 - lines[qLineEnd].y1;
       if (gap > wrapGapMax) break;
-      if (looksLikeOptionLine(next, seedMinX)) break;
+      if ((!isCodeMode || gap >= Math.max(14, Math.round(refH * 0.95))) && looksLikeOptionLine(next, seedMinX)) break;
       qLineEnd++;
     }
   }
